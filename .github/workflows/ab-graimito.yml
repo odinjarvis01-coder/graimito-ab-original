@@ -1,0 +1,59 @@
+name: A/B GraimitoPDF abismo (M1)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      parejas:
+        description: "Parejas base/parcheado por configuracion de hilos"
+        default: "15"
+      semilla:
+        description: "Semilla del abismo (la de la ronda publica es 525608750)"
+        default: "525608750"
+
+jobs:
+  ab:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Maquina
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu hw.memsize
+          rustc --version && cargo --version && python3 --version
+
+      - name: Descargar este repo (parche y bench)
+        uses: actions/checkout@v4
+
+      - name: Clonar la arena y generar el abismo
+        run: |
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git arena
+          python3 -m pip install --quiet numpy
+          python3 arena/generar.py abismo --semilla "${{ inputs.semilla || '525608750' }}" --out "$RUNNER_TEMP/out"
+          ls -lh "$RUNNER_TEMP/out"
+
+      - name: Compilar base v0.1.3 y parcheado
+        run: |
+          git clone --depth 1 --branch v0.1.3 https://github.com/frank-graimito/GraimitoPDF.git graimito-base
+          cp -R graimito-base graimito-nuevo
+          cd graimito-nuevo && git apply ../graimito-mejora-interactividad.patch && cd ..
+          (cd graimito-base && cargo build --release --locked --bin graimito)
+          (cd graimito-nuevo && cargo build --release --locked --bin graimito)
+
+      - name: A/B con todos los hilos del runner
+        run: |
+          python3 bench_abismo.py \
+            graimito-base/target/release/graimito \
+            graimito-nuevo/target/release/graimito \
+            "$RUNNER_TEMP/out/singularidad_abismo.pdf" \
+            "${{ inputs.parejas || '15' }}" 3
+
+      - name: A/B con 1 hilo (camino escalar, sin paralelismo)
+        run: |
+          python3 bench_abismo.py \
+            graimito-base/target/release/graimito \
+            graimito-nuevo/target/release/graimito \
+            "$RUNNER_TEMP/out/singularidad_abismo.pdf" \
+            "${{ inputs.parejas || '15' }}" 1
