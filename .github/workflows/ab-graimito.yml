@@ -30,7 +30,7 @@ jobs:
       - name: Clonar la arena y generar el abismo
         run: |
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git arena
-          python3 -m pip install --quiet numpy
+          python3 -m pip install --quiet --break-system-packages numpy
           python3 arena/generar.py abismo --semilla "${{ inputs.semilla || '525608750' }}" --out "$RUNNER_TEMP/out"
           ls -lh "$RUNNER_TEMP/out"
 
