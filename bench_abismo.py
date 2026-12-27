@@ -1,74 +1,69 @@
 #!/usr/bin/env python3
-"""A/B base vs parcheado sobre el abismo: parejas alternando orden, medianas.
+"""A/B base/parcheado en páginas lentas de internet (pasar): baja solo esos PDFs de Digital
+Corpora con el método _sacar de la arena, comprueba PPM idéntico y cronometra alternando."""
+import hashlib, json, os, statistics, subprocess, sys, urllib.request, zlib
 
-Uso: bench_abismo.py BIN_BASE BIN_NUEVO PDF [PAREJAS] [HILOS]
-El tiempo que cuenta es el que el propio adaptador declara para la pagina
-(paso "pagina", campo "s"), que excluye escribir el PPM, como en la arena.
-"""
-import hashlib
-import json
-import os
-import statistics
-import subprocess
-import sys
-import tempfile
-import time
+COLECCION = "https://digitalcorpora.s3.amazonaws.com/corpora/files/CC-MAIN-2021-31-PDF-UNTRUNCATED/zipfiles/"
+PAGINAS = [("3949072", 11), ("3949072", 1), ("3949072", 23), ("3949713", 12),
+           ("1811795", 15), ("1359631", 15), ("0760840", 18), ("1449238", 1),
+           ("7868020", 1), ("4252578", 8), ("2684727", 2), ("3309453", 7)]
 
-
-def correr(binario, pdf, hilos, tmp, etiqueta):
-    prefijo = os.path.join(tmp, etiqueta)
-    env = dict(os.environ, GRAIMITO_THREADS=str(hilos))
-    t0 = time.perf_counter()
-    salida = subprocess.run(
-        [binario, pdf, "992", prefijo, "1"],
-        capture_output=True, text=True, env=env, timeout=300,
-    )
-    pared = time.perf_counter() - t0
-    if salida.returncode != 0:
-        raise SystemExit(f"{etiqueta} fallo ({salida.returncode}): {salida.stderr[-2000:]}")
-    pagina = None
-    for linea in salida.stdout.splitlines():
+def pedir(url, desde, hasta):
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8", "Range": f"bytes={desde}-{hasta}"})
+    for intento in range(4):
         try:
-            paso = json.loads(linea)
-        except json.JSONDecodeError:
-            continue
-        if paso.get("paso") == "pagina":
-            pagina = paso["s"]
-    if pagina is None:
-        raise SystemExit(f"{etiqueta} no emitio paso pagina: {salida.stdout[-2000:]}")
-    with open(prefijo + "_p1.ppm", "rb") as f:
-        huella = hashlib.sha256(f.read()).hexdigest()
-    return pagina, pared, huella
+            return urllib.request.urlopen(req, timeout=120).read()
+        except OSError:
+            if intento == 3:
+                raise
 
+def sacar(d):
+    z = d["zip"]
+    url = "%s%04d-%04d/%04d.zip" % (COLECCION, z // 1000 * 1000, z // 1000 * 1000 + 999, z)
+    cab = pedir(url, d["en"], d["en"] + d["ocupa"] + 1024)
+    ini = 30 + int.from_bytes(cab[26:28], "little") + int.from_bytes(cab[28:30], "little")
+    datos = cab[ini:ini + d["ocupa"]]
+    return zlib.decompress(datos, -15) if d["deflate"] else datos
+
+def bajar(dest):
+    os.makedirs(dest, exist_ok=True)
+    lista = {d["id"]: d for d in json.load(open("arena/medir/internet_lista.json"))["pdfs"]}
+    for doc in sorted({d for d, _ in PAGINAS}):
+        ruta = os.path.join(dest, doc + ".pdf")
+        if os.path.exists(ruta):
+            continue
+        datos = sacar(lista[doc])
+        assert hashlib.sha256(datos).hexdigest() == lista[doc]["sha256"], doc
+        open(ruta, "wb").write(datos)
+        print("bajado", doc, len(datos), flush=True)
+
+def correr(binario, pdf, pagina, reps, prefijo):
+    args = [binario, pdf, "1000", prefijo] + [str(pagina)] * reps
+    out = subprocess.run(args, capture_output=True, text=True)
+    ts = [json.loads(l)["s"] * 1000 for l in out.stdout.splitlines() if '"pagina"' in l]
+    assert len(ts) == reps, (binario, pdf, pagina, out.stdout, out.stderr)
+    return ts
 
 def main():
-    base, nuevo, pdf = sys.argv[1], sys.argv[2], sys.argv[3]
-    parejas = int(sys.argv[4]) if len(sys.argv) > 4 else 15
-    hilos = int(sys.argv[5]) if len(sys.argv) > 5 else 3
-    with tempfile.TemporaryDirectory() as tmp:
-        # Calentamiento + identidad de salida, fuera de la medicion.
-        _, _, h_base = correr(base, pdf, hilos, tmp, "cal_base")
-        _, _, h_nuevo = correr(nuevo, pdf, hilos, tmp, "cal_nuevo")
-        print(f"PPM identico bit a bit: {h_base == h_nuevo} ({h_base[:16]}...)")
-        if h_base != h_nuevo:
-            raise SystemExit("Las salidas difieren: no se mide velocidad sobre dibujos distintos.")
-        tiempos = {"base": [], "nuevo": []}
-        for i in range(parejas):
-            orden = [("base", base), ("nuevo", nuevo)] if i % 2 == 0 else [("nuevo", nuevo), ("base", base)]
-            for nombre, binario in orden:
-                pagina, pared, _ = correr(binario, pdf, hilos, tmp, f"{nombre}_{i}")
-                tiempos[nombre].append(pagina)
-                print(f"pareja {i + 1:2d} {nombre:5s} pagina {pagina * 1000:8.1f} ms  pared {pared * 1000:8.1f} ms")
-    mb, mn = statistics.median(tiempos["base"]), statistics.median(tiempos["nuevo"])
-    ratios = [n / b for b, n in zip(tiempos["base"], tiempos["nuevo"])]
-    gana = sum(1 for r in ratios if r < 1)
-    print()
-    print(f"hilos={hilos} parejas={parejas}")
-    print(f"base     mediana {mb * 1000:.1f} ms  (min {min(tiempos['base']) * 1000:.1f}, max {max(tiempos['base']) * 1000:.1f})")
-    print(f"parcheado mediana {mn * 1000:.1f} ms  (min {min(tiempos['nuevo']) * 1000:.1f}, max {max(tiempos['nuevo']) * 1000:.1f})")
-    print(f"mediana parcheado/base: {mn / mb:.4f}  ({(1 - mn / mb) * 100:+.2f} %)")
-    print(f"mediana de ratios por pareja: {statistics.median(ratios):.4f}; parejas ganadas por el parche: {gana}/{parejas}")
-
+    base, nuevo = sys.argv[1], sys.argv[2]
+    dest = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "internet")
+    reps = 15
+    bajar(dest)
+    for doc, pagina in PAGINAS:
+        pdf = os.path.join(dest, doc + ".pdf")
+        correr(base, pdf, pagina, 1, "/tmp/base")
+        correr(nuevo, pdf, pagina, 1, "/tmp/nuevo")
+        a = open(f"/tmp/base_p{pagina}.ppm", "rb").read()
+        b = open(f"/tmp/nuevo_p{pagina}.ppm", "rb").read()
+        identico = a == b
+        med = {0: [], 1: []}
+        for ronda in range(3):
+            orden = [0, 1] if ronda % 2 == 0 else [1, 0]
+            for i in orden:
+                ts = correr([base, nuevo][i], pdf, pagina, reps, "/tmp/ab")
+                med[i].append(statistics.median(ts[1:]))
+        mb, mn = statistics.median(med[0]), statistics.median(med[1])
+        print(f"{doc}|{pagina} PPM-identico={identico} base {mb:.2f}ms nuevo {mn:.2f}ms {(mb/mn-1)*100:+.1f}%", flush=True)
 
 if __name__ == "__main__":
     main()
