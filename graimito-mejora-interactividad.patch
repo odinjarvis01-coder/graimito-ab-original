@@ -1,0 +1,163 @@
+diff --git a/crates/render/src/pieces.rs b/crates/render/src/pieces.rs
+index 9a3712f..afeec78 100644
+--- a/crates/render/src/pieces.rs
++++ b/crates/render/src/pieces.rs
+@@ -315,7 +315,11 @@ impl Scan<'_> {
+         (a.n, a.name, a.text) = (0, 0..0, 0..0);
+         let d = self.d;
+         let (marks, space) = (self.marks, self.space);
+-        if let Some(q) = marks.quick(from, &mut a.v, |code| count(code, space)) {
++        // `quick` solo acierta si lo primero es un número o el operador sin operandos: con un nombre o una
++        // cadena delante (Tf, Tj) buscaría el operador para nada.
++        let first = d.get(marks.skip(from)).copied().unwrap_or(0);
++        let numeric = matches!(first, b'0'..=b'9' | b'-' | b'+' | b'.') || first.is_ascii_alphabetic();
++        if numeric && let Some(q) = marks.quick(from, &mut a.v, |code| count(code, space)) {
+             (self.i, a.n) = (q.end, q.n);
+             return Step::Op(q.code);
+         }
+@@ -458,7 +462,7 @@ impl Scan<'_> {
+                     self.raw(f.range.start, done);
+                 } else if let Some((kind, ctm, page)) = self.settled(&f) {
+                     let mut s = Specks { pts: f.pts, ends: f.ends, inks: f.inks, ..Specks::new(kind, ctm) };
+-                    let dabs = Arc::new(s.dabs(&ctm, page));
++                    let dabs = Arc::new(s.dabs(&ctm, page, None));
+                     s.pts.clear();
+                     s.ends.clear();
+                     self.items.push(Item::Figs(Figs {
+@@ -483,7 +487,6 @@ impl Scan<'_> {
+                     t.bytes.truncate(t.ends[n - 1] as usize);
+                     t.count = t.bytes.len();
+                     t.cost = n as u64 * SPECK.1 + t.count as u64;
+-                    t.bytes.iter().for_each(|&b| t.used[b as usize] = true);
+                     if let Some(g) = self.guess
+                         && let Some((name, font)) = &g.font
+                         && self.d[t.font.clone()] == **name
+@@ -498,10 +501,14 @@ impl Scan<'_> {
+                             forms: std::mem::take(&mut t.forms),
+                             ..Specks::new(Kind::Text { pen: None }, g.ctm)
+                         };
+-                        let done = Some(Arc::new(s.dabs(&g.ctm, g.page)));
++                        // De paso salen los códigos usados, sin otra pasada por las cadenas.
++                        let done = Some(Arc::new(s.dabs(&g.ctm, g.page, Some(&mut t.used))));
+                         s = Specks { font: s.font, inks: s.inks, done, ..Specks::new(Kind::Text { pen: None }, g.ctm) };
+                         t.early = Some(s);
+                     }
++                    if t.early.is_none() {
++                        t.bytes.iter().for_each(|&b| t.used[b as usize] = true);
++                    }
+                     self.items.push(Item::Texts(t));
+                     self.raw(self.last, done);
+                 } else {
+diff --git a/crates/render/src/specks.rs b/crates/render/src/specks.rs
+index 3bfe0e8..d30f268 100644
+--- a/crates/render/src/specks.rs
++++ b/crates/render/src/specks.rs
+@@ -218,8 +218,8 @@ impl Specks {
+         self.finish(ink);
+     }
+ 
+-    /// Lo que aporta a cada píxel de `page` con la matriz `m`.
+-    pub(crate) fn dabs(&self, m: &Matrix, page: IRect) -> Dabs {
++    /// Lo que aporta a cada píxel de `page` con la matriz `m`. En un texto, `used` recoge qué códigos aparecen.
++    pub(crate) fn dabs(&self, m: &Matrix, page: IRect, mut used: Option<&mut [bool; 256]>) -> Dabs {
+         let mut out = Dabs {
+             head: Vec::new(),
+             body: Vec::new(),
+@@ -229,6 +229,7 @@ impl Specks {
+         let mut merger = Merger::default();
+         let mut stamp = gr_raster::Stamp::default();
+         let (mut shape, mut delta, mut small) = (Vec::new(), None, false);
++        let mut glyphs = [None; 256];
+         let b = &mut out.bounds;
+         let mut form = 0;
+         for (r, &(from, _)) in self.inks.iter().enumerate() {
+@@ -250,9 +251,16 @@ impl Specks {
+                     while self.forms.get(form + 1).is_some_and(|n| n.0 as usize <= f) {
+                         form += 1;
+                     }
+-                    font.dabs(&self.bytes[start..end], self.pts[f], &self.forms[form].1, pen, m, |x, y, c| {
+-                        put(x, y, &c)
+-                    });
++                    font.dabs(
++                        &self.bytes[start..end],
++                        self.pts[f],
++                        &self.forms[form].1,
++                        pen,
++                        m,
++                        &mut glyphs,
++                        used.as_deref_mut(),
++                        |x, y, c| put(x, y, &c),
++                    );
+                     continue;
+                 }
+                 let pts = &self.pts[start..end];
+diff --git a/crates/render/src/tape.rs b/crates/render/src/tape.rs
+index 855b904..925d360 100644
+--- a/crates/render/src/tape.rs
++++ b/crates/render/src/tape.rs
+@@ -654,7 +654,7 @@ impl Tape {
+                 }
+                 Shape::Specks(s) => {
+                     // Lo ya hecho se hizo con esta matriz: los lotes solo existen a escala 1.
+-                    let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.dabs(&m, page)));
++                    let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.dabs(&m, page, None)));
+                     return Ok((Path::new(), FillRule::NonZero, dabs.bounds, How::Dabs(dabs)));
+                 }
+                 Shape::Stroke(style) => {
+diff --git a/crates/render/src/text/tiny.rs b/crates/render/src/text/tiny.rs
+index 8f82556..2c8145a 100644
+--- a/crates/render/src/text/tiny.rs
++++ b/crates/render/src/text/tiny.rs
+@@ -29,7 +29,7 @@ const MEASURE: u64 = 20_000;
+ const EDGE: u64 = 120;
+ 
+ /// En unidades del cuerpo.
+-struct Glyph {
++pub(crate) struct Glyph {
+     advance: f64,
+     space: bool,
+     area: f64,
+@@ -161,13 +161,17 @@ impl Tiny {
+ 
+     /// Reparte la tinta de `text`, que empieza en `at`, con la parte lineal de Tm y el cuerpo en `form` y la CTM `m`. Un
+     /// trazo de ancho `stroke` pinta encima toda la pluma a lo largo del contorno, sin pasar de llenar la caja.
+-    pub(crate) fn dabs(
+-        &self,
++    pub(crate) fn dabs<'a>(
++        &'a self,
+         text: &[u8],
+         at: Point,
+         form: &[f64; 5],
+         stroke: Option<f64>,
+         m: &Matrix,
++        // Glifos ya medidos de este lote: buscarlos en su `OnceLock` por letra y cadena se nota con millones.
++        cache: &mut [Option<&'a Glyph>; 256],
++        // Qué códigos aparecen, si quien llama lo necesita: sale de la misma pasada que mide la tinta.
++        used: Option<&mut [bool; 256]>,
+         mut put: impl FnMut(i32, i32, Cell),
+     ) {
+         let [a, b, c, d, size] = *form;
+@@ -205,9 +209,13 @@ impl Tiny {
+             let (fill, line) = (fill / most, ((half + half.min(fill)) / most).min(1.0));
+             (fill + line - fill * line) * most / g.area
+         };
++        let mut used = used;
+         let (mut x, mut area, mut y0, mut y1) = (0.0, 0.0, 0.0f64, 0.0f64);
+         for &b in text {
+-            let g = self.glyph(b);
++            if let Some(u) = &mut used {
++                u[b as usize] = true;
++            }
++            let g = *cache[b as usize].get_or_insert_with(|| self.glyph(b));
+             area += g.area * scale(g);
+             (y0, y1) = (y0.min(g.bounds.y0), y1.max(g.bounds.y1));
+             x += self.step(g, size);
+@@ -219,7 +227,7 @@ impl Tiny {
+         let fine = size.abs() * along.x.hypot(along.y).max(up.x.hypot(up.y)) > FINE;
+         x = 0.0;
+         for &b in text {
+-            let g = self.glyph(b);
++            let g = *cache[b as usize].get_or_insert_with(|| self.glyph(b));
+             let (r, unit) = (&g.bounds, scale(g));
+             if fine {
+                 let (w, h) = ((r.x1 - r.x0) / PARTS as f64, (r.y1 - r.y0) / PARTS as f64);
